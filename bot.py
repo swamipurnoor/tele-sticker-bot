@@ -46,6 +46,9 @@ SIGNAL_MAX_STICKERS = 200
 # with signalstickers-client's pinned caps (httpx<=0.24.1, cryptography<4.0) -- they
 # cannot be installed into the same environment. So sticker-convert lives in its own
 # venv and is only ever invoked as an external CLI subprocess, same as gallery-dl.
+# Pinned below 2.22.0.3, which introduced a bug in upload_whatsapp.py passing a
+# Path instead of str to piexif.load(), breaking every .wastickers export.
+STICKER_CONVERT_VERSION = "2.22.0.2"
 STICKER_CONVERT_VENV = Path("sticker_convert_venv")
 STICKER_CONVERT_BIN = STICKER_CONVERT_VENV / "bin" / "sticker-convert"
 STICKER_CONVERT_READY = threading.Event()
@@ -79,8 +82,9 @@ main_event_loop = None
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path.startswith("/packs/"):
-            safe_name = Path(self.path[len("/packs/"):]).name  # strip any path traversal
+        req_path = urlparse(self.path).path
+        if req_path.startswith("/packs/"):
+            safe_name = Path(req_path[len("/packs/"):]).name  # strip any path traversal
             if not safe_name:
                 self.send_response(404)
                 self.end_headers()
@@ -164,7 +168,7 @@ def ensure_sticker_convert_installed():
     NOTE: on Render's native runtime, this venv is rebuilt on every deploy/restart (ephemeral
     disk), so the first pack-import after each restart may need to wait ~1-2 minutes. If you'd
     rather pay this cost at build time instead, set your Render Build Command to:
-        pip install -r requirements.txt && python -m venv sticker_convert_venv && sticker_convert_venv/bin/pip install sticker-convert
+        pip install -r requirements.txt && python -m venv sticker_convert_venv && sticker_convert_venv/bin/pip install sticker-convert==2.22.0.2
     -- this function will then see the binary already present and skip straight to "ready".
     """
     if STICKER_CONVERT_BIN.exists():
@@ -175,7 +179,11 @@ def ensure_sticker_convert_installed():
         logger.info("Setting up sticker-convert in an isolated venv (first run only)...")
         subprocess.run([sys.executable, "-m", "venv", str(STICKER_CONVERT_VENV)], check=True, timeout=120)
         pip_bin = STICKER_CONVERT_VENV / "bin" / "pip"
-        subprocess.run([str(pip_bin), "install", "--quiet", "sticker-convert"], check=True, timeout=900)
+        subprocess.run(
+            [str(pip_bin), "install", "--quiet", f"sticker-convert=={STICKER_CONVERT_VERSION}"],
+            check=True,
+            timeout=900,
+        )
         logger.info("sticker-convert isolated venv ready")
         STICKER_CONVERT_READY.set()
     except Exception as e:
@@ -211,20 +219,26 @@ def center_crop_to_square(img: Image.Image) -> Image.Image:
 def convert_to_apng(input_path: Path, output_path: Path) -> bool:
     try:
         with Image.open(input_path) as img:
-            img = img.convert("RGBA")
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            img = img.convert("RGBA" if has_alpha else "RGB")
             img = center_crop_to_square(img)
             img = img.resize(STICKER_SIZE, Image.LANCZOS)
-            
-            # Try progressively smaller sizes until under 300KB
-            size = 512
-            while size >= 256:
-                img_resized = img.resize((size, size), Image.LANCZOS)
-                img_resized.save(output_path, format="PNG", optimize=True, compress_level=9)
-                if output_path.stat().st_size <= 300 * 1024:
-                    break
-                size -= 32
-                
-        return True
+
+            img.save(output_path, format="PNG", optimize=True, compress_level=9)
+            if output_path.stat().st_size > 300_000:
+                quant_method = (
+                    Image.Quantize.FASTOCTREE if has_alpha else Image.Quantize.MEDIANCUT
+                )
+                for colors in (256, 128, 64):
+                    img.quantize(colors=colors, method=quant_method).save(
+                        output_path, format="PNG", optimize=True, compress_level=9
+                    )
+                    if output_path.stat().st_size <= 300_000:
+                        break
+
+        return output_path.stat().st_size <= 300_000
     except Exception as e:
         logger.error(f"Image conversion failed: {e}")
         return False
@@ -513,7 +527,8 @@ def compress_for_signal(input_dir: Path, output_dir: Path, title: str, author: s
     if result is None:
         return False
     if result.returncode != 0:
-        logger.error(f"sticker-convert (signal) failed (code {result.returncode}): {result.stderr}")
+        details = f"{result.stderr}\n{result.stdout}".strip()
+        logger.error(f"sticker-convert (signal) failed (code {result.returncode}): {details[-2000:]}")
         return False
     if not any(output_dir.iterdir()):
         logger.error(f"sticker-convert (signal) produced no output files. stdout: {result.stdout}")
@@ -543,7 +558,8 @@ def compress_for_whatsapp(input_dir: Path, output_dir: Path, title: str, author:
     if result is None:
         return None
     if result.returncode != 0:
-        logger.error(f"sticker-convert (whatsapp) failed (code {result.returncode}): {result.stderr}")
+        details = f"{result.stderr}\n{result.stdout}".strip()
+        logger.error(f"sticker-convert (whatsapp) failed (code {result.returncode}): {details[-2000:]}")
         return None
     wastickers_files = list(output_dir.glob("*.wastickers"))
     if not wastickers_files:
