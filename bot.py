@@ -2,9 +2,6 @@ import os
 import sys
 import io
 import json
-import time
-import mimetypes
-from html import escape as escape_html
 import logging
 import subprocess
 import uuid
@@ -46,18 +43,10 @@ SIGNAL_MAX_STICKERS = 200
 # with signalstickers-client's pinned caps (httpx<=0.24.1, cryptography<4.0) -- they
 # cannot be installed into the same environment. So sticker-convert lives in its own
 # venv and is only ever invoked as an external CLI subprocess, same as gallery-dl.
-# Pinned below 2.22.0.3, which introduced a bug in upload_whatsapp.py passing a
-# Path instead of str to piexif.load(), breaking every .wastickers export.
 STICKER_CONVERT_VERSION = "2.22.0.2"
 STICKER_CONVERT_VENV = Path("sticker_convert_venv")
 STICKER_CONVERT_BIN = STICKER_CONVERT_VENV / "bin" / "sticker-convert"
 STICKER_CONVERT_READY = threading.Event()
-STICKER_CONVERT_ERROR: str | None = None
-
-# Files generated for the WhatsApp download link (.wastickers), served by the same
-# HTTP server that already handles the Telegram webhook + Render health check.
-HOSTED_PACKS_DIR = Path("hosted_packs")
-HOSTED_PACKS_DIR.mkdir(exist_ok=True)
 
 # ─── STICKER.LY (unofficial API used by the Android app) ──────────────────────
 STICKERLY_API_URL = "https://api.sticker.ly/v3.1/stickerPack/{}"
@@ -89,47 +78,6 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        req_path = urlparse(self.path).path
-        if req_path.startswith("/packs/"):
-            safe_name = Path(req_path[len("/packs/"):]).name  # strip any path traversal
-            if not safe_name:
-                self.send_response(404)
-                self.end_headers()
-                return
-
-            # Bare pack id (no extension) -> render the install landing page.
-            if "." not in safe_name:
-                meta_path = HOSTED_PACKS_DIR / f"{safe_name}.json"
-                if meta_path.is_file():
-                    meta = json.loads(meta_path.read_text())
-                    body = render_pack_landing_page(safe_name, meta).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-                return
-
-            # Otherwise: the raw .wastickers download, or a preview sticker image.
-            file_path = HOSTED_PACKS_DIR / safe_name
-            if file_path.is_file():
-                data = file_path.read_bytes()
-                content_type = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
-                self.send_response(200)
-                self.send_header("Content-Type", content_type)
-                if safe_name.endswith(".wastickers"):
-                    self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-            else:
-                self.send_response(404)
-                self.end_headers()
-            return
-
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"OK")
@@ -201,7 +149,6 @@ def ensure_sticker_convert_installed():
         pip install -r requirements.txt && python -m venv sticker_convert_venv && sticker_convert_venv/bin/pip install sticker-convert==2.22.0.2
     -- this function will then verify the version matches and skip straight to "ready".
     """
-    global STICKER_CONVERT_ERROR
     if STICKER_CONVERT_BIN.exists():
         installed_version = _get_installed_sticker_convert_version()
         if installed_version == STICKER_CONVERT_VERSION:
@@ -222,12 +169,10 @@ def ensure_sticker_convert_installed():
             check=True,
             timeout=900,
         )
-        STICKER_CONVERT_ERROR = None
         logger.info(f"sticker-convert=={STICKER_CONVERT_VERSION} isolated venv ready")
         STICKER_CONVERT_READY.set()
     except Exception as e:
         err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-        STICKER_CONVERT_ERROR = err[:200]
         logger.error(f"Failed to set up sticker-convert ({err})", exc_info=True)
 
 
@@ -581,151 +526,6 @@ def compress_for_signal(input_dir: Path, output_dir: Path, title: str, author: s
     return True
 
 
-def compress_for_whatsapp(
-    input_dir: Path, output_dir: Path, title: str, author: str
-) -> tuple[Path | None, str | None]:
-    """
-    Builds a WhatsApp-ready .wastickers file from `input_dir` (resizes/recompresses to
-    animated/static WebP under WhatsApp's limits, adds a tray icon, packages the zip).
-    Returns (path_to_wastickers, error_message). Does NOT log into a live WhatsApp account --
-    it just creates the file locally, which we then host for download (see build_whatsapp_link below).
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    result = _run_sticker_convert([
-        "--input-dir", str(input_dir),
-        "--output-dir", str(output_dir),
-        "--title", title,
-        "--author", author,
-        "--preset", "whatsapp",
-        "--export-whatsapp",
-        "--no-confirm",
-        "--no-progress",
-    ])
-    if result is None:
-        return None, "sticker-convert timed out or failed to launch"
-    if result.returncode != 0:
-        details = f"{result.stderr}\n{result.stdout}".strip()
-        logger.error(f"sticker-convert (whatsapp) failed (code {result.returncode}): {details[-2000:]}")
-        snippet = details[-300:] if details else "no output"
-        return None, f"sticker-convert exited with code {result.returncode}: {snippet}"
-    wastickers_files = list(output_dir.glob("*.wastickers"))
-    if not wastickers_files:
-        details = f"{result.stderr}\n{result.stdout}".strip()
-        logger.error(f"sticker-convert (whatsapp) produced no .wastickers file. output: {details[-2000:]}")
-        snippet = details[-300:] if details else "no output"
-        return None, f"no .wastickers file produced: {snippet}"
-    return wastickers_files[0], None
-
-
-def render_pack_landing_page(pack_id: str, meta: dict) -> str:
-    title = escape_html(meta.get("title") or "Sticker Pack")
-    author = escape_html(meta.get("author") or "")
-    count = meta.get("count", 0)
-    animated_count = meta.get("animated_count", 0)
-    previews = meta.get("previews", [])
-    file_url = f"/packs/{pack_id}.wastickers"
-    animated_note = f" · {animated_count} animated" if animated_count else ""
-    preview_html = "".join(
-        f'<img src="/packs/{p}" class="preview" alt="" loading="lazy">' for p in previews
-    )
-
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>{title} - WhatsApp Sticker Pack</title>
-<style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-         background: #f0f2f5; margin: 0; padding: 32px 16px 48px; color: #111b21; }}
-  .card {{ max-width: 420px; margin: 0 auto; background: #fff; border-radius: 16px;
-           padding: 28px 24px; box-shadow: 0 2px 16px rgba(0,0,0,0.08); text-align: center; }}
-  h1 {{ font-size: 22px; margin: 4px 0 2px; }}
-  .author {{ color: #667781; font-size: 14px; margin-bottom: 4px; }}
-  .count {{ color: #667781; font-size: 13px; margin-bottom: 18px; }}
-  .previews {{ display: flex; justify-content: center; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }}
-  .preview {{ width: 72px; height: 72px; object-fit: contain; background: #f0f2f5; border-radius: 12px; }}
-  .install-btn {{ display: block; width: 100%; box-sizing: border-box; background: #25D366;
-                  color: #fff; font-size: 16px; font-weight: 600; padding: 15px 0; border-radius: 10px;
-                  text-decoration: none; margin-bottom: 22px; }}
-  .install-btn:active {{ background: #1ea952; }}
-  .steps {{ text-align: left; font-size: 13px; color: #3b4a54; line-height: 1.6; padding-left: 20px; margin: 0; }}
-  .steps li {{ margin-bottom: 6px; }}
-  .appstores {{ margin-top: 18px; font-size: 12px; color: #667781; }}
-  .appstores a {{ color: #128C7E; text-decoration: none; }}
-</style>
-</head>
-<body>
-  <div class="card">
-    <div class="previews">{preview_html}</div>
-    <h1>{title}</h1>
-    <div class="author">by {author}</div>
-    <div class="count">{count} sticker{"s" if count != 1 else ""}{animated_note}</div>
-    <a class="install-btn" href="{file_url}">⬇️ Download for WhatsApp</a>
-    <ol class="steps">
-      <li>Tap the button above to download the pack.</li>
-      <li>Open the downloaded file. If asked which app to open it with, choose a
-          sticker-pack installer app (see links below if you don't have one).</li>
-      <li>Inside that app, tap <strong>Add to WhatsApp</strong>.</li>
-    </ol>
-    <div class="appstores">
-      Don't have a compatible app yet?
-      <a href="https://play.google.com/store/search?q=sticker%20maker%20whatsapp&c=apps">Google Play</a>
-      &middot; <a href="https://apps.apple.com/search?term=sticker%20maker%20whatsapp">App Store</a>
-    </div>
-  </div>
-</body>
-</html>"""
-
-
-def cleanup_old_hosted_packs(max_age_hours: int = 48):
-    """Prunes hosted pack files older than max_age_hours, so disk usage doesn't grow unbounded."""
-    cutoff = time.time() - max_age_hours * 3600
-    try:
-        for f in HOSTED_PACKS_DIR.iterdir():
-            if f.is_file() and f.stat().st_mtime < cutoff:
-                f.unlink(missing_ok=True)
-    except Exception as e:
-        logger.error(f"Failed cleaning up hosted_packs: {e}")
-
-
-def build_whatsapp_link(
-    raw_dir: Path, title: str, author: str, work_dir: Path, animated_count: int = 0
-) -> tuple[str | None, str | None]:
-    """
-    Runs the WhatsApp export, hosts the resulting .wastickers file plus a few sticker
-    previews, and returns (landing_page_url, error_message) -- matching the
-    "preview + one big install button" pattern used by existing sticker-sharing sites.
-    """
-    wa_out_dir = work_dir / "whatsapp_out"
-    wastickers_path, wa_err = compress_for_whatsapp(raw_dir, wa_out_dir, title, author)
-    if not wastickers_path:
-        return None, wa_err
-
-    cleanup_old_hosted_packs()
-
-    pack_id = str(uuid.uuid4())
-    shutil.copy(wastickers_path, HOSTED_PACKS_DIR / f"{pack_id}.wastickers")
-
-    sticker_files = sorted(wa_out_dir.glob("*.webp"))
-    previews = []
-    for i, p in enumerate(sticker_files[:4]):
-        preview_name = f"{pack_id}_p{i}.webp"
-        shutil.copy(p, HOSTED_PACKS_DIR / preview_name)
-        previews.append(preview_name)
-
-    meta = {
-        "title": title,
-        "author": author,
-        "count": len(sticker_files),
-        "animated_count": animated_count,
-        "previews": previews,
-    }
-    (HOSTED_PACKS_DIR / f"{pack_id}.json").write_text(json.dumps(meta))
-
-    return f"{RENDER_EXTERNAL_URL}/packs/{pack_id}", None
-
-
 def match_compressed_outputs(
     input_items: list[tuple[Path, str]], output_dir: Path
 ) -> list[tuple[Path, str]]:
@@ -744,7 +544,7 @@ def match_compressed_outputs(
 async def run_pack_import_pipeline(
     update: Update, title: str, author: str, items: list[tuple[Path, str]], work_dir: Path
 ):
-    """Shared instant pipeline: convert a downloaded/extracted pack and upload/host it as both a Signal and a WhatsApp pack."""
+    """Shared instant pipeline: convert a downloaded/extracted pack and upload it to Signal."""
     try:
         if not STICKER_CONVERT_READY.is_set():
             await update.message.reply_text(
@@ -785,35 +585,16 @@ async def run_pack_import_pipeline(
         else:
             signal_err = "sticker-convert (signal) failed"
 
-        whatsapp_url, whatsapp_err = await asyncio.to_thread(
-            build_whatsapp_link, raw_dir, title, author, work_dir, animated_count
-        )
-
-        await update.message.reply_text(
-            _format_pack_result(signal_url, whatsapp_url, signal_err, whatsapp_err)
-        )
+        await update.message.reply_text(_format_pack_result(signal_url, signal_err))
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _format_pack_result(
-    signal_url: str | None,
-    whatsapp_url: str | None,
-    signal_err: str | None = None,
-    whatsapp_err: str | None = None,
-) -> str:
-    lines = ["🎉 Done!" if (signal_url or whatsapp_url) else "❌ Conversion failed for both formats."]
+def _format_pack_result(signal_url: str | None, signal_err: str | None = None) -> str:
     if signal_url:
-        lines.append(f"\n✅ Signal:\n{signal_url}")
-    else:
-        reason = f"\nReason: {signal_err}" if signal_err else ""
-        lines.append(f"\n❌ Signal upload failed.{reason}")
-    if whatsapp_url:
-        lines.append(f"\n✅ WhatsApp (download, then import with a sticker-pack app like Sticker Maker):\n{whatsapp_url}")
-    else:
-        reason = f"\nReason: {whatsapp_err}" if whatsapp_err else ""
-        lines.append(f"\n❌ WhatsApp pack creation failed.{reason}")
-    return "\n".join(lines)
+        return f"🎉 Done!\n\n✅ Signal:\n{signal_url}"
+    reason = f"\nReason: {signal_err}" if signal_err else ""
+    return f"❌ Signal upload failed.{reason}"
 
 
 async def handle_stickerly_link(update: Update, context: ContextTypes.DEFAULT_TYPE, pack_id: str):
@@ -922,9 +703,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• Forward WhatsApp stickers to this chat\n"
             "• Send any image directly\n"
             "• Paste a Sticker.ly pack link, or send a .wastickers file, to auto-import\n"
-            "  a whole pack (uploads immediately, no need for /done)\n\n"
-            "Every finished pack gives you 2 links: one to install on Signal, and one to\n"
-            "download and import into WhatsApp with a sticker-pack app.\n\n"
+            "  a whole pack to Signal (uploads immediately, no need for /done)\n\n"
             "Send /done when finished to upload a manually-built pack.\n"
             "Send /cancel to discard the current session."
         )
@@ -945,9 +724,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "• Forward WhatsApp stickers to this chat\n"
                 "• Send any image directly\n"
                 "• Paste a Sticker.ly pack link, or send a .wastickers file, to auto-import\n"
-                "  a whole pack (uploads immediately, no need for /done)\n\n"
-                "Every finished pack gives you 2 links: one to install on Signal, and one to\n"
-                "download and import into WhatsApp with a sticker-pack app.\n\n"
+                "  a whole pack to Signal (uploads immediately, no need for /done)\n\n"
                 "Send /done when finished to upload a manually-built pack.\n"
                 "Send /cancel to discard the current session."
             )
@@ -1058,27 +835,6 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"📦 Compiling {len(stickers)} sticker(s) and uploading to Signal...")
     signal_url, signal_err = await upload_to_signal(stickers, title, author)
 
-    whatsapp_url = None
-    whatsapp_err = None
-    if STICKER_CONVERT_READY.is_set():
-        work_dir = TEMP_DIR / f"done_wa_{uuid.uuid4()}"
-        raw_dir = work_dir / "raw"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            for i, p in enumerate(stickers):
-                shutil.copy(p, raw_dir / f"{i:04d}{p.suffix}")
-            whatsapp_url, whatsapp_err = await asyncio.to_thread(
-                build_whatsapp_link, raw_dir, title, author, work_dir
-            )
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
-    else:
-        if STICKER_CONVERT_ERROR:
-            whatsapp_err = f"converter setup failed: {STICKER_CONVERT_ERROR}"
-        else:
-            whatsapp_err = "converter is still finishing startup setup; try again in a minute"
-        logger.warning(f"Skipping WhatsApp export in /done: {whatsapp_err}")
-
     user_sessions.pop(user_id, None)
     for s in stickers:
         try:
@@ -1086,9 +842,7 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    await update.message.reply_text(
-        _format_pack_result(signal_url, whatsapp_url, signal_err, whatsapp_err)
-    )
+    await update.message.reply_text(_format_pack_result(signal_url, signal_err))
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1112,7 +866,6 @@ def main():
     threading.Thread(target=run_health_server, daemon=True).start()
     logger.info("Health server started")
 
-    cleanup_old_hosted_packs()
     threading.Thread(target=ensure_sticker_convert_installed, daemon=True).start()
 
     import asyncio
