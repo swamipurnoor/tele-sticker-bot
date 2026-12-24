@@ -15,7 +15,7 @@ import zipfile
 import asyncio
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from PIL import Image
 import httpx
 from telegram import Update
@@ -52,6 +52,7 @@ STICKER_CONVERT_VERSION = "2.22.0.2"
 STICKER_CONVERT_VENV = Path("sticker_convert_venv")
 STICKER_CONVERT_BIN = STICKER_CONVERT_VENV / "bin" / "sticker-convert"
 STICKER_CONVERT_READY = threading.Event()
+STICKER_CONVERT_ERROR: str | None = None
 
 # Files generated for the WhatsApp download link (.wastickers), served by the same
 # HTTP server that already handles the Telegram webhook + Render health check.
@@ -81,6 +82,12 @@ main_event_loop = None
 # ─── HEALTH SERVER (keeps Render alive + receives webhook updates) ──────────────
 
 class HealthHandler(BaseHTTPRequestHandler):
+    timeout = 30
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
     def do_GET(self):
         req_path = urlparse(self.path).path
         if req_path.startswith("/packs/"):
@@ -129,13 +136,13 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     # ← CHANGE 3: new method — Telegram POSTs updates here
     def do_POST(self):
-        if self.path == f"/{TELEGRAM_TOKEN}" and telegram_app and main_event_loop:
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
+        req_path = urlparse(self.path).path
+        if TELEGRAM_TOKEN and req_path == f"/{TELEGRAM_TOKEN}" and telegram_app and main_event_loop:
             try:
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length)
                 data = json.loads(body.decode("utf-8"))
                 update = Update.de_json(data, telegram_app.bot)
-                import asyncio
                 main_event_loop.call_soon_threadsafe(
                     telegram_app.update_queue.put_nowait,
                     update,
@@ -154,40 +161,74 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 def run_health_server():
     port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
+    server.daemon_threads = True
     server.serve_forever()
+
+
+def _get_installed_sticker_convert_version() -> str | None:
+    venv_python = STICKER_CONVERT_VENV / "bin" / "python"
+    if not venv_python.exists():
+        return None
+    try:
+        res = subprocess.run(
+            [
+                str(venv_python),
+                "-c",
+                "import importlib.metadata; print(importlib.metadata.version('sticker-convert'))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip() or None
+    except Exception as e:
+        logger.warning(f"Failed checking installed sticker-convert version: {e}")
+    return None
 
 
 def ensure_sticker_convert_installed():
     """
     Installs sticker-convert into its own isolated venv (see note above) if not already
-    present. Runs in a background thread at startup so it never blocks the health server
-    from binding $PORT immediately. Until this finishes, pack-import requests are told to
-    retry shortly rather than failing outright.
+    present at the pinned version. Runs in a background thread at startup so it never blocks
+    the health server from binding $PORT immediately. Until this finishes, pack-import requests
+    are told to retry shortly rather than failing outright.
 
     NOTE: on Render's native runtime, this venv is rebuilt on every deploy/restart (ephemeral
     disk), so the first pack-import after each restart may need to wait ~1-2 minutes. If you'd
     rather pay this cost at build time instead, set your Render Build Command to:
         pip install -r requirements.txt && python -m venv sticker_convert_venv && sticker_convert_venv/bin/pip install sticker-convert==2.22.0.2
-    -- this function will then see the binary already present and skip straight to "ready".
+    -- this function will then verify the version matches and skip straight to "ready".
     """
+    global STICKER_CONVERT_ERROR
     if STICKER_CONVERT_BIN.exists():
-        STICKER_CONVERT_READY.set()
-        logger.info("sticker-convert already installed (isolated venv found)")
-        return
+        installed_version = _get_installed_sticker_convert_version()
+        if installed_version == STICKER_CONVERT_VERSION:
+            STICKER_CONVERT_READY.set()
+            logger.info(f"sticker-convert=={installed_version} already installed (isolated venv found)")
+            return
+        logger.warning(
+            f"sticker-convert version mismatch (found {installed_version!r}, "
+            f"expected {STICKER_CONVERT_VERSION!r}); reinstalling..."
+        )
     try:
-        logger.info("Setting up sticker-convert in an isolated venv (first run only)...")
-        subprocess.run([sys.executable, "-m", "venv", str(STICKER_CONVERT_VENV)], check=True, timeout=120)
         pip_bin = STICKER_CONVERT_VENV / "bin" / "pip"
+        if not pip_bin.exists():
+            logger.info("Setting up sticker-convert in an isolated venv (first run only)...")
+            subprocess.run([sys.executable, "-m", "venv", str(STICKER_CONVERT_VENV)], check=True, timeout=120)
         subprocess.run(
             [str(pip_bin), "install", "--quiet", f"sticker-convert=={STICKER_CONVERT_VERSION}"],
             check=True,
             timeout=900,
         )
-        logger.info("sticker-convert isolated venv ready")
+        STICKER_CONVERT_ERROR = None
+        logger.info(f"sticker-convert=={STICKER_CONVERT_VERSION} isolated venv ready")
         STICKER_CONVERT_READY.set()
     except Exception as e:
-        logger.error(f"Failed to set up sticker-convert: {e}")
+        err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        STICKER_CONVERT_ERROR = err[:200]
+        logger.error(f"Failed to set up sticker-convert ({err})", exc_info=True)
 
 
 # ─── GALLERY-DL CONFIG ─────────────────────────────────────────────────────────
@@ -284,12 +325,15 @@ def download_pinterest_image(url: str, dest_dir: Path) -> Path | None:
 
 # ─── SIGNAL UPLOAD ─────────────────────────────────────────────────────────────
 
-async def upload_to_signal(stickers: list[Path | tuple[Path, str]], pack_title: str, author: str) -> str | None:
+async def upload_to_signal(
+    stickers: list[Path | tuple[Path, str]], pack_title: str, author: str
+) -> tuple[str | None, str | None]:
     """
     Uploads a finished set of Signal-ready image files (PNG for static, APNG for animated).
     `stickers` accepts either plain Paths (defaults to a generic emoji, used by the manual
     /done flow) or (Path, emoji) tuples (used by the WhatsApp/Sticker.ly import flow, so each
     sticker can keep its original emoji tag).
+    Returns (pack_url, error_message).
     """
     try:
         pack = LocalStickerPack()
@@ -312,10 +356,11 @@ async def upload_to_signal(stickers: list[Path | tuple[Path, str]], pack_title: 
         async with StickersClient(SIGNAL_USERNAME, SIGNAL_PASSWORD) as client:
             pack_id, pack_key = await client.upload_pack(pack)
 
-        return f"https://signal.art/addstickers/#pack_id={pack_id}&pack_key={pack_key}"
+        return f"https://signal.art/addstickers/#pack_id={pack_id}&pack_key={pack_key}", None
     except Exception as e:
-        logger.error(f"Signal upload failed: {e}")
-        return None
+        err = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        logger.error(f"Signal upload failed ({err})", exc_info=True)
+        return None, err[:200]
 
 
 # ─── WHATSAPP / STICKER.LY PACK IMPORT ─────────────────────────────────────────
@@ -536,13 +581,14 @@ def compress_for_signal(input_dir: Path, output_dir: Path, title: str, author: s
     return True
 
 
-def compress_for_whatsapp(input_dir: Path, output_dir: Path, title: str, author: str) -> Path | None:
+def compress_for_whatsapp(
+    input_dir: Path, output_dir: Path, title: str, author: str
+) -> tuple[Path | None, str | None]:
     """
     Builds a WhatsApp-ready .wastickers file from `input_dir` (resizes/recompresses to
     animated/static WebP under WhatsApp's limits, adds a tray icon, packages the zip).
-    Returns the path to the generated .wastickers file, or None on failure. Does NOT log
-    into a live WhatsApp account -- it just creates the file locally, which we then host
-    for download (see build_whatsapp_link below).
+    Returns (path_to_wastickers, error_message). Does NOT log into a live WhatsApp account --
+    it just creates the file locally, which we then host for download (see build_whatsapp_link below).
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     result = _run_sticker_convert([
@@ -556,16 +602,19 @@ def compress_for_whatsapp(input_dir: Path, output_dir: Path, title: str, author:
         "--no-progress",
     ])
     if result is None:
-        return None
+        return None, "sticker-convert timed out or failed to launch"
     if result.returncode != 0:
         details = f"{result.stderr}\n{result.stdout}".strip()
         logger.error(f"sticker-convert (whatsapp) failed (code {result.returncode}): {details[-2000:]}")
-        return None
+        snippet = details[-300:] if details else "no output"
+        return None, f"sticker-convert exited with code {result.returncode}: {snippet}"
     wastickers_files = list(output_dir.glob("*.wastickers"))
     if not wastickers_files:
-        logger.error(f"sticker-convert (whatsapp) produced no .wastickers file. stdout: {result.stdout}")
-        return None
-    return wastickers_files[0]
+        details = f"{result.stderr}\n{result.stdout}".strip()
+        logger.error(f"sticker-convert (whatsapp) produced no .wastickers file. output: {details[-2000:]}")
+        snippet = details[-300:] if details else "no output"
+        return None, f"no .wastickers file produced: {snippet}"
+    return wastickers_files[0], None
 
 
 def render_pack_landing_page(pack_id: str, meta: dict) -> str:
@@ -642,16 +691,16 @@ def cleanup_old_hosted_packs(max_age_hours: int = 48):
 
 def build_whatsapp_link(
     raw_dir: Path, title: str, author: str, work_dir: Path, animated_count: int = 0
-) -> str | None:
+) -> tuple[str | None, str | None]:
     """
     Runs the WhatsApp export, hosts the resulting .wastickers file plus a few sticker
-    previews, and returns a link to a landing page (not the raw file) -- matching the
+    previews, and returns (landing_page_url, error_message) -- matching the
     "preview + one big install button" pattern used by existing sticker-sharing sites.
     """
     wa_out_dir = work_dir / "whatsapp_out"
-    wastickers_path = compress_for_whatsapp(raw_dir, wa_out_dir, title, author)
+    wastickers_path, wa_err = compress_for_whatsapp(raw_dir, wa_out_dir, title, author)
     if not wastickers_path:
-        return None
+        return None, wa_err
 
     cleanup_old_hosted_packs()
 
@@ -674,7 +723,7 @@ def build_whatsapp_link(
     }
     (HOSTED_PACKS_DIR / f"{pack_id}.json").write_text(json.dumps(meta))
 
-    return f"{RENDER_EXTERNAL_URL}/packs/{pack_id}"
+    return f"{RENDER_EXTERNAL_URL}/packs/{pack_id}", None
 
 
 def match_compressed_outputs(
@@ -725,29 +774,45 @@ async def run_pack_import_pipeline(
 
         signal_ok = await asyncio.to_thread(compress_for_signal, raw_dir, signal_out_dir, title, author)
         signal_url = None
+        signal_err = None
         if signal_ok:
             matched = match_compressed_outputs(items, signal_out_dir)
             if matched:
                 await update.message.reply_text("☁️ Uploading to Signal...")
-                signal_url = await upload_to_signal(matched, title, author)
+                signal_url, signal_err = await upload_to_signal(matched, title, author)
+            else:
+                signal_err = "no matching compressed stickers produced"
+        else:
+            signal_err = "sticker-convert (signal) failed"
 
-        whatsapp_url = await asyncio.to_thread(build_whatsapp_link, raw_dir, title, author, work_dir, animated_count)
+        whatsapp_url, whatsapp_err = await asyncio.to_thread(
+            build_whatsapp_link, raw_dir, title, author, work_dir, animated_count
+        )
 
-        await update.message.reply_text(_format_pack_result(signal_url, whatsapp_url))
+        await update.message.reply_text(
+            _format_pack_result(signal_url, whatsapp_url, signal_err, whatsapp_err)
+        )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _format_pack_result(signal_url: str | None, whatsapp_url: str | None) -> str:
+def _format_pack_result(
+    signal_url: str | None,
+    whatsapp_url: str | None,
+    signal_err: str | None = None,
+    whatsapp_err: str | None = None,
+) -> str:
     lines = ["🎉 Done!" if (signal_url or whatsapp_url) else "❌ Conversion failed for both formats."]
     if signal_url:
         lines.append(f"\n✅ Signal:\n{signal_url}")
     else:
-        lines.append("\n❌ Signal upload failed.")
+        reason = f"\nReason: {signal_err}" if signal_err else ""
+        lines.append(f"\n❌ Signal upload failed.{reason}")
     if whatsapp_url:
         lines.append(f"\n✅ WhatsApp (download, then import with a sticker-pack app like Sticker Maker):\n{whatsapp_url}")
     else:
-        lines.append("\n❌ WhatsApp pack creation failed.")
+        reason = f"\nReason: {whatsapp_err}" if whatsapp_err else ""
+        lines.append(f"\n❌ WhatsApp pack creation failed.{reason}")
     return "\n".join(lines)
 
 
@@ -991,9 +1056,10 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     author = update.effective_user.first_name or "Sticker Bot"
 
     await update.message.reply_text(f"📦 Compiling {len(stickers)} sticker(s) and uploading to Signal...")
-    signal_url = await upload_to_signal(stickers, title, author)
+    signal_url, signal_err = await upload_to_signal(stickers, title, author)
 
     whatsapp_url = None
+    whatsapp_err = None
     if STICKER_CONVERT_READY.is_set():
         work_dir = TEMP_DIR / f"done_wa_{uuid.uuid4()}"
         raw_dir = work_dir / "raw"
@@ -1001,9 +1067,17 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             for i, p in enumerate(stickers):
                 shutil.copy(p, raw_dir / f"{i:04d}{p.suffix}")
-            whatsapp_url = await asyncio.to_thread(build_whatsapp_link, raw_dir, title, author, work_dir)
+            whatsapp_url, whatsapp_err = await asyncio.to_thread(
+                build_whatsapp_link, raw_dir, title, author, work_dir
+            )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+    else:
+        if STICKER_CONVERT_ERROR:
+            whatsapp_err = f"converter setup failed: {STICKER_CONVERT_ERROR}"
+        else:
+            whatsapp_err = "converter is still finishing startup setup; try again in a minute"
+        logger.warning(f"Skipping WhatsApp export in /done: {whatsapp_err}")
 
     user_sessions.pop(user_id, None)
     for s in stickers:
@@ -1012,7 +1086,9 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
-    await update.message.reply_text(_format_pack_result(signal_url, whatsapp_url))
+    await update.message.reply_text(
+        _format_pack_result(signal_url, whatsapp_url, signal_err, whatsapp_err)
+    )
 
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1048,7 +1124,6 @@ def main():
         while True:
             try:
                 app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
-                telegram_app = app                    # ← CHANGE 5: expose app to HealthHandler
 
                 app.add_handler(CommandHandler("start", start))
                 app.add_handler(CommandHandler("done", done))
@@ -1063,14 +1138,18 @@ def main():
                 logger.info("Bot is running...")
                 async with app:
                     await app.start()
-                    # ← CHANGE 6: register webhook instead of polling
-                    webhook_url = f"{RENDER_EXTERNAL_URL}/{TELEGRAM_TOKEN}"
-                    await app.bot.set_webhook(webhook_url)
-                    logger.info(f"Webhook registered: {webhook_url}")
-                    await asyncio.Event().wait()  # run forever
+                    telegram_app = app                # ← CHANGE 5: expose started app to HealthHandler
+                    try:
+                        # ← CHANGE 6: register webhook instead of polling
+                        webhook_url = f"{RENDER_EXTERNAL_URL}/{TELEGRAM_TOKEN}"
+                        await app.bot.set_webhook(webhook_url)
+                        logger.info(f"Webhook registered: {webhook_url}")
+                        await asyncio.Event().wait()  # run forever
+                    finally:
+                        telegram_app = None           # ← CHANGE 7: stop queuing before shutdown
             except Exception as e:
                 logger.error(f"Bot crashed: {e}, restarting in 5 seconds...")
-                telegram_app = None                   # ← CHANGE 7: clear ref on crash
+                telegram_app = None
                 await asyncio.sleep(5)
 
     asyncio.run(run_bot())
